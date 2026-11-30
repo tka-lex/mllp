@@ -1,6 +1,10 @@
 import * as iconv from "iconv-lite";
 
-function decode(msgBuffer: Buffer, hl7Encoding: string): string {
+function decode(
+  msgBuffer: Buffer,
+  hl7Encoding: string,
+  onError?: (error: unknown) => void,
+): string {
   try {
     if (hl7Encoding.startsWith("8859/")) {
       return iconv.decode(msgBuffer, `ISO-${hl7Encoding.replace("/", "-")}`);
@@ -12,8 +16,7 @@ function decode(msgBuffer: Buffer, hl7Encoding: string): string {
       return iconv.decode(msgBuffer, "ascii");
     }
   } catch (e) {
-    // eslint-disable-next-line no-console
-    console.error("Error during decode: ", e);
+    onError?.(e);
   }
   return msgBuffer.toString(); // Fallback if encoding is not supported.
 }
