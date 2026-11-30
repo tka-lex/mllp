@@ -2,6 +2,10 @@ import net from "net";
 import EventEmitter from "events";
 import { Message } from "@sourceblock-ug/sb-sl7";
 import decoder from "./decoder";
+import type { MllpLogFunction, MllpLogger } from "./logger";
+import { toLogger } from "./logger";
+
+export type { MllpLogFunction, MllpLogger } from "./logger";
 
 // The header is a vertical tab character <VT> its hex value is 0x0b.
 // The trailer is a field separator character <FS> (hex 0x1c) immediately followed by a carriage return <CR> (hex 0x0d)
@@ -15,22 +19,24 @@ export interface Renderable {
   render(): string | Buffer;
 }
 
-function isARenderable(obj: any): obj is Renderable {
+function isARenderable(obj: unknown): obj is Renderable {
   return (
     typeof obj === "object" &&
-    Object.prototype.hasOwnProperty.call(obj, "render") &&
+    obj !== null &&
+    !Buffer.isBuffer(obj) &&
+    "render" in obj &&
     typeof obj.render === "function"
   );
 }
 
 function getPayload(hl7Data: Buffer | Renderable | string): string | Buffer {
-  if (typeof hl7Data === "object" && isARenderable(hl7Data)) {
+  if (isARenderable(hl7Data)) {
     return hl7Data.render();
   }
   return hl7Data;
 }
 
-export const cleanupString= (msg: string, removeParts: string[]): string => {
+export const cleanupString = (msg: string, removeParts: string[]): string => {
   return removeParts.reduce((acc, part) => {
     return acc.replace(part, "");
   }, msg);
@@ -47,12 +53,12 @@ export function mllpSendMessage(
   callback: (
     err: Error | null,
     response: string | null,
-    responseMessage: string | null
+    responseMessage: string | null,
   ) => void,
-  logger?: (msg: string) => void
+  logger?: MllpLogger | MllpLogFunction,
 ) {
   // Render Message if it is an object:
-  const log = logger || console.log;
+  const log = toLogger(logger);
   const payload: string | Buffer = getPayload(hl7Data);
 
   // Continue with Sending:
@@ -62,22 +68,22 @@ export function mllpSendMessage(
       port: receivingPort,
     },
     () => {
-      log(`Sending data to ${receivingHost}:${receivingPort}`);
+      log.debug(`Sending data to ${receivingHost}:${receivingPort}`);
       sendingClient.write(VT, () => {
         sendingClient.write(payload, () => {
           sendingClient.write(FS + CR);
         });
       });
-    }
+    },
   );
 
   const terminate = () => {
-    log(`closing connection with ${receivingHost}:${receivingPort}`);
+    log.debug(`closing connection with ${receivingHost}:${receivingPort}`);
     sendingClient.end();
   };
 
   sendingClient.on("data", (rawAckData) => {
-    log(`${receivingHost}:${receivingPort} ACKED data`);
+    log.debug(`${receivingHost}:${receivingPort} ACKED data`);
 
     const responseMessage = rawAckData.toString().replace(VT, "");
     const ackData = responseMessage.split("\r")[1]; // Ack data
@@ -87,7 +93,7 @@ export function mllpSendMessage(
   });
 
   sendingClient.on("error", (error) => {
-    log(`${receivingHost}:${receivingPort} couldn't process data`);
+    log.warn(`${receivingHost}:${receivingPort} couldn't process data`, error);
 
     callback(error, null, null);
     terminate();
@@ -122,7 +128,9 @@ interface OpenSocket {
  * @constructor MLLPServer
  * @param {string} host a resolvable hostname or IP Address
  * @param {number} port a valid free port for the server to listen on.
- * @param defaultLogger
+ * @param defaultLogger logger with level methods, or a plain log function.
+ *   Message content is only ever passed to `trace`; a plain function never
+ *   receives it. Without a logger nothing is logged.
  * @param {number} timeout after which the answer is sended.
  * @param {string} defaultCharset for Message decoding
  * @param {string} timeoutAck like AA or AE - default is AA
@@ -150,7 +158,7 @@ export class MLLPServer extends EventEmitter {
 
   protected readonly TIMEOUT: number;
 
-  protected logger: (msg: string, ...data: unknown[]) => void;
+  protected logger: MllpLogger;
 
   protected charset: string;
 
@@ -169,16 +177,16 @@ export class MLLPServer extends EventEmitter {
   constructor(
     host: string,
     port: number,
-    defaultLogger?: (msg: string) => void,
+    defaultLogger?: MllpLogger | MllpLogFunction,
     timeout?: number,
     defaultCharset?: string,
-    timeoutAck?: string
+    timeoutAck?: string,
   ) {
     super();
     this.HOST = host || "127.0.0.1";
     this.PORT = port || 6969;
     this.TIMEOUT = timeout || 600;
-    this.logger = defaultLogger || console.log;
+    this.logger = toLogger(defaultLogger);
     this.TIMEOUTS = {};
     this.openEvents = {};
     this.timeoutAck =
@@ -197,13 +205,15 @@ export class MLLPServer extends EventEmitter {
     try {
       this.Server = net.createServer((sock) => {
         let message: Buffer = Buffer.from("", "binary");
-        this.logger(`CONNECTED: ${sock.remoteAddress}:${sock.remotePort}`);
+        this.logger.debug(
+          `CONNECTED: ${sock.remoteAddress}:${sock.remotePort}`,
+        );
         this.addSocket(sock);
 
         sock.on("end", () => {
           // This should not happen, but if it does, tell everyone who is interested
           this.emit("hl7-closed", this.updateState());
-          this.logger("server disconnected", this.HOST, this.PORT);
+          this.logger.debug(`server disconnected ${this.HOST}:${this.PORT}`);
           this.removeSocket(sock);
         });
 
@@ -236,7 +246,7 @@ export class MLLPServer extends EventEmitter {
         });
 
         sock.on("close", () => {
-          this.logger(`CLOSED: ${sock.remoteAddress} ${sock.remotePort}`);
+          this.logger.debug(`CLOSED: ${sock.remoteAddress} ${sock.remotePort}`);
           // Tell the outside world out connection state:
           this.removeSocket(sock);
           this.emit("hl7-disconnected", this.updateState());
@@ -245,14 +255,14 @@ export class MLLPServer extends EventEmitter {
 
       if (this.HOST !== "0.0.0.0") {
         this.Server.listen(this.PORT, this.HOST, () => {
-          this.logger(`Listen now to ${this.HOST}:${this.PORT}`);
+          this.logger.info(`Listen now to ${this.HOST}:${this.PORT}`);
           setImmediate(() => {
             this.emit("hl7-ready", this.updateState());
           });
         });
       } else {
         this.Server.listen(this.PORT, () => {
-          this.logger(`Listen now to [any]:${this.PORT}`);
+          this.logger.info(`Listen now to [any]:${this.PORT}`);
           setImmediate(() => {
             this.emit("hl7-ready", this.updateState());
           });
@@ -264,11 +274,13 @@ export class MLLPServer extends EventEmitter {
       });
 
       this.Server.on("error", (err) => {
-        this.logger(`Error during MLLP Connection`, err);
+        this.logger.error(`Error during MLLP Connection`, err);
       });
     } catch (e) {
-      this.logger(`Error Listen to ${this.HOST}:${this.PORT}`, e);
-      throw new Error(`Error Listen to ${this.HOST}:${this.PORT}`);
+      this.logger.error(`Error Listen to ${this.HOST}:${this.PORT}`, e);
+      throw new Error(`Error Listen to ${this.HOST}:${this.PORT}`, {
+        cause: e,
+      });
     }
   }
 
@@ -284,15 +296,25 @@ export class MLLPServer extends EventEmitter {
 
     if (encoding !== "UNICODE UTF-8") {
       // Decoding needed:
-      messageString = decoder(messageBuffer, encoding);
+      messageString = decoder(messageBuffer, encoding, (error) => {
+        this.logger.warn(
+          `Could not decode message as ${encoding}, falling back to UTF-8`,
+          error,
+        );
+      });
       data2 = new Message(messageString);
       msgId = data2.getString("MSH-10");
     }
-    this.logger(`Message:\r\n${messageString.replace(/\r/g, "\n")}\r\n\r\n`);
-
     if (msgId === "") {
       msgId = Math.random().toString(36).substring(2);
     }
+
+    // Only the id is logged. The content may hold patient data and goes to
+    // TRACE exclusively.
+    this.logger.info(`Received message ${msgId} (${data2.getString("MSH-9")})`);
+    this.logger.trace(
+      `Message ${msgId}:\r\n${messageString.replace(/\r/g, "\n")}\r\n\r\n`,
+    );
 
     const event: IncomingMessageEvent = {
       id: msgId,
@@ -322,7 +344,7 @@ export class MLLPServer extends EventEmitter {
       const ackMsg = Message.createResponse(
         event.hl7,
         "AR",
-        "Message already in progress"
+        "Message already in progress",
       );
       ackMsg.cleanup();
       const ack = ackMsg.render();
@@ -374,7 +396,10 @@ export class MLLPServer extends EventEmitter {
     return message.render();
   }
 
-  private handleAck(event: IncomingMessageEvent, mode: any): boolean {
+  private handleAck(
+    event: IncomingMessageEvent,
+    mode: "direct" | "timeout",
+  ): boolean {
     if (this.openEvents[event.id] !== undefined) {
       const inMsg = this.openEvents[event.id];
       delete this.openEvents[event.id];
@@ -407,12 +432,14 @@ export class MLLPServer extends EventEmitter {
         inMsg.sock.write(VT + ack + FS + CR);
         return true;
       } catch (e) {
-        this.logger(`Error sending response in mode ${mode}`, e);
+        this.logger.error(
+          `Error sending response for message ${event.id} in mode ${mode}`,
+          e,
+        );
       }
     } else {
-      this.logger(
-        `Response already send! Cannot process another response in mode ${mode}`,
-        event
+      this.logger.warn(
+        `Response for message ${event.id} already send! Cannot process another response in mode ${mode}`,
       );
     }
     return false;
@@ -428,12 +455,11 @@ export class MLLPServer extends EventEmitter {
           buffer: inMsg.org,
           ...event,
         },
-        "direct"
+        "direct",
       );
     }
-    this.logger(
-      `Response already send! Cannot process another response directly.`,
-      event
+    this.logger.warn(
+      `Response for message ${event.id} already send! Cannot process another response directly.`,
     );
     return false;
   }
@@ -446,14 +472,14 @@ export class MLLPServer extends EventEmitter {
     receivingHost: string,
     receivingPort: number,
     hl7Data: Buffer | Renderable | string,
-    callback: (err: Error | null, response: string | null) => void
+    callback: (err: Error | null, response: string | null) => void,
   ) {
     mllpSendMessage(
       receivingHost,
       receivingPort,
       hl7Data,
       callback,
-      this.logger
+      this.logger,
     );
   }
 
