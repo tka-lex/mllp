@@ -26,7 +26,16 @@ const SILENT: MllpLogger = {
   error: noop,
 };
 
-export function toLogger(logger?: MllpLogFunction | MllpLogger): MllpLogger {
+const LEVELS = ["trace", "debug", "info", "warn", "error"] as const;
+
+/**
+ * Builds the logger the library works with. A level the given logger does not
+ * have (winston, for example, has no `trace`) is silent instead of throwing
+ * on the first entry.
+ */
+export function toLogger(
+  logger?: MllpLogFunction | Partial<MllpLogger>,
+): MllpLogger {
   if (logger === undefined || logger === null) {
     return SILENT;
   }
@@ -39,5 +48,17 @@ export function toLogger(logger?: MllpLogFunction | MllpLogger): MllpLogger {
       error: logger,
     };
   }
-  return logger;
+  const complete = { ...SILENT };
+  for (const level of LEVELS) {
+    // Looked up on every call: loggers such as pino replace their level
+    // methods when the level changes at runtime. Called on the logger, so
+    // loggers that rely on `this` keep working.
+    complete[level] = (msg, ...data) => {
+      const method = logger[level];
+      if (typeof method === "function") {
+        method.call(logger, msg, ...data);
+      }
+    };
+  }
+  return complete;
 }

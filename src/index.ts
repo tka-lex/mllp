@@ -1,7 +1,13 @@
 import net from "net";
 import EventEmitter from "events";
-import { Message } from "@sourceblock-ug/sb-sl7";
-import decoder from "./decoder";
+import type { DecodeErrorHandler } from "@sourceblock-ug/sb-sl7";
+import { decode, Message } from "@sourceblock-ug/sb-sl7";
+import {
+  describeConfiguredCharset,
+  describeMessageCharset,
+  INVALID_MSH18,
+  resolveCharset,
+} from "./charset";
 import type { MllpLogFunction, MllpLogger } from "./logger";
 import { toLogger } from "./logger";
 
@@ -55,7 +61,7 @@ export function mllpSendMessage(
     response: string | null,
     responseMessage: string | null,
   ) => void,
-  logger?: MllpLogger | MllpLogFunction,
+  logger?: Partial<MllpLogger> | MllpLogFunction,
 ) {
   // Render Message if it is an object:
   const log = toLogger(logger);
@@ -121,6 +127,8 @@ export interface MLLPConnectionState {
 interface OpenSocket {
   sock: net.Socket;
   org: Buffer;
+  /** The message as decoded for the event. */
+  msg: string;
 }
 
 // noinspection JSUnusedGlobalSymbols
@@ -130,9 +138,13 @@ interface OpenSocket {
  * @param {number} port a valid free port for the server to listen on.
  * @param defaultLogger logger with level methods, or a plain log function.
  *   Message content is only ever passed to `trace`; a plain function never
- *   receives it. Without a logger nothing is logged.
+ *   receives it. A level the logger does not have is silent. Without a logger
+ *   nothing is logged.
  * @param {number} timeout after which the answer is sended.
- * @param {string} defaultCharset for Message decoding
+ * @param {string} defaultCharset character set (MSH-18 notation, such as
+ *   `8859/1`) of messages without MSH-18. Default `UNICODE UTF-8`. A character
+ *   set that is not supported is reported once as a warning; such messages
+ *   are then read as UTF-8.
  * @param {string} timeoutAck like AA or AE - default is AA
  *
  * @fires MLLPServer#hl7
@@ -177,7 +189,7 @@ export class MLLPServer extends EventEmitter {
   constructor(
     host: string,
     port: number,
-    defaultLogger?: MllpLogger | MllpLogFunction,
+    defaultLogger?: Partial<MllpLogger> | MllpLogFunction,
     timeout?: number,
     defaultCharset?: string,
     timeoutAck?: string,
@@ -193,8 +205,9 @@ export class MLLPServer extends EventEmitter {
       typeof timeoutAck === "string" && timeoutAck.length === 2
         ? timeoutAck.toUpperCase()
         : "AA";
-    this.charset =
-      defaultCharset !== undefined ? `${defaultCharset}` : "UNICODE UTF-8";
+    this.charset = this.checkDefaultCharset(
+      defaultCharset !== undefined ? `${defaultCharset}` : "UNICODE UTF-8",
+    );
     this.connectionEventState = {
       host: this.HOST,
       port: this.PORT,
@@ -274,7 +287,13 @@ export class MLLPServer extends EventEmitter {
       });
 
       this.Server.on("error", (err) => {
-        this.logger.error(`Error during MLLP Connection`, err);
+        // Listening fails asynchronously (a port in use, for example), so it
+        // cannot be thrown from the constructor. Without this event a caller
+        // waiting for "hl7-ready" would never learn about it. Reported once:
+        // whoever listens for the event reports it, otherwise it is logged.
+        if (!this.emit("hl7-error", err)) {
+          this.logger.error(`Error during MLLP Connection`, err);
+        }
       });
     } catch (e) {
       this.logger.error(`Error Listen to ${this.HOST}:${this.PORT}`, e);
@@ -284,27 +303,65 @@ export class MLLPServer extends EventEmitter {
     }
   }
 
-  private handleIncomingMessage(messageBuffer: Buffer, sock: net.Socket) {
-    let messageString = messageBuffer.toString();
-    let data2 = new Message(messageString);
-    let msgId: string = data2.getString("MSH-10");
-    let encoding = data2.getString("MSH-18");
-    if (encoding === undefined || encoding === null || encoding === "") {
-      // use Default:
-      encoding = this.charset;
+  /**
+   * Checks the default character set once, so a name that is not supported
+   * is reported at the start instead of with every message without MSH-18.
+   * Such messages are read as UTF-8, as sb-sl7 would do anyway.
+   */
+  private checkDefaultCharset(name: string): string {
+    const charset = resolveCharset(name);
+    let supported = true;
+    decode(Buffer.from("MSH"), charset, () => {
+      supported = false;
+    });
+    if (supported) {
+      return charset;
     }
+    this.logger.warn(
+      `Default character set ${describeConfiguredCharset(name)} is not supported, messages without MSH-18 are read as UTF-8`,
+    );
+    return "UNICODE UTF-8";
+  }
 
-    if (encoding !== "UNICODE UTF-8") {
-      // Decoding needed:
-      messageString = decoder(messageBuffer, encoding, (error) => {
-        this.logger.warn(
-          `Could not decode message as ${encoding}, falling back to UTF-8`,
-          error,
-        );
-      });
-      data2 = new Message(messageString);
-      msgId = data2.getString("MSH-10");
+  /**
+   * Reported by sb-sl7 when a message could not be decoded with its character
+   * set and was read as UTF-8 instead. MSH-18 comes from the sender, so only
+   * a character set of HL7 table 0211 is named above TRACE.
+   */
+  private readonly onDecodeError: DecodeErrorHandler = (error, charset) => {
+    const name = describeMessageCharset(charset);
+    if (name !== INVALID_MSH18) {
+      this.logger.warn(
+        `Could not decode message as ${name}, falling back to UTF-8`,
+        error,
+      );
+      return;
     }
+    // The value, and the error that may repeat it, could be message content.
+    this.logger.warn(
+      `Could not decode message as ${name}, falling back to UTF-8`,
+    );
+    this.logger.trace(
+      `Character set (MSH-18) that could not be decoded: ${JSON.stringify(charset)}`,
+      error,
+    );
+  };
+
+  private handleIncomingMessage(messageBuffer: Buffer, sock: net.Socket) {
+    // MSH-18 is read from the message as UTF-8, which is enough for the MSH
+    // segment. Without MSH-18 the default character set of the server applies.
+    // The ISO names of ASCII, Latin-1 and UTF-8 are passed on as HL7 names.
+    // `new Message(buffer)` of sb-sl7 cannot be used: it has no default
+    // character set and does not return the decoded text, and rendering the
+    // message instead would change its segment separators.
+    const utf8 = messageBuffer.toString();
+    let data2 = new Message(utf8);
+    const charset = resolveCharset(data2.getString("MSH-18") || this.charset);
+    const messageString = decode(messageBuffer, charset, this.onDecodeError);
+    if (messageString !== utf8) {
+      data2 = new Message(messageString);
+    }
+    let msgId: string = data2.getString("MSH-10");
     if (msgId === "") {
       msgId = Math.random().toString(36).substring(2);
     }
@@ -330,7 +387,9 @@ export class MLLPServer extends EventEmitter {
         this.handleAck(event, "timeout");
       }, this.TIMEOUT);
 
-      this.openEvents[msgId] = { sock, org: messageBuffer }; // save socket and Message for Response
+      // Socket and message are kept for the response. The decoded text is
+      // kept too, so the response is built from the same text as the event.
+      this.openEvents[msgId] = { sock, org: messageBuffer, msg: messageString };
 
       /**
        * MLLP HL7 Event. Fired when a HL7 Message is received.
@@ -450,8 +509,10 @@ export class MLLPServer extends EventEmitter {
       const inMsg = this.openEvents[event.id];
       return this.handleAck(
         {
-          hl7: new Message(inMsg.org),
-          msg: inMsg.org.toString(),
+          // Parsed from the decoded text: the raw buffer would be read
+          // without the default character set of the server.
+          hl7: new Message(inMsg.msg),
+          msg: inMsg.msg,
           buffer: inMsg.org,
           ...event,
         },
